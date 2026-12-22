@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Copy Paste TikTok
 // @namespace    copy-paste-tiktok
-// @version      1.0.0
+// @version      1.1.0
 // @description  Copia portadas de videos, fotos y frames de videos de TikTok en la mejor calidad disponible, listos para pegar en Premiere Pro, Photoshop, etc.
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTUiIGZpbGw9IiMwMTAxMDEiLz48ZyBmb250LWZhbWlseT0iQXJpYWwgQmxhY2ssQXJpYWwsSGVsdmV0aWNhLHNhbnMtc2VyaWYiIGZvbnQtd2VpZ2h0PSI5MDAiIGZvbnQtc2l6ZT0iNDIiIHRleHQtYW5jaG9yPSJtaWRkbGUiPjx0ZXh0IHg9IjI5LjUiIHk9IjQ1IiBmaWxsPSIjMjVGNEVFIj5SPC90ZXh0Pjx0ZXh0IHg9IjM0LjUiIHk9IjQ5IiBmaWxsPSIjRkUyQzU1Ij5SPC90ZXh0Pjx0ZXh0IHg9IjMyIiB5PSI0NyIgZmlsbD0iI2ZmZiI+UjwvdGV4dD48L2c+PC9zdmc+Cg==
 // @match        https://www.tiktok.com/*
@@ -25,11 +25,13 @@
   // Tamaño mínimo (en píxeles) para que una imagen o video cuente
   const TAMANO_MINIMO = 150;
   // Cada cuántos milisegundos, como máximo, se revisa qué hay bajo el mouse
-  const PAUSA_ENTRE_REVISIONES = 70;
+  const PAUSA_ENTRE_REVISIONES = 100;
+  // Cuánto se espera después de que la página deja de moverse para volver a mostrar los botones
+  const ESPERA_TRAS_MOVER = 180;
   // Tiempo que el mouse debe quedarse quieto sobre una foto para prepararla
-  const ESPERA_PRECARGA = 180;
+  const ESPERA_PRECARGA = 200;
   // Cuántas imágenes ya preparadas se guardan en memoria
-  const MAX_CACHE = 5;
+  const MAX_CACHE = 4;
   // ===============================================================
 
   const TEXTOS = {
@@ -39,22 +41,24 @@
   };
 
   // ---------- Interfaz ----------
+  // Los botones viven sueltos encima de la página. El script no mete nada
+  // dentro de los videos ni cambia nada de TikTok, para no estorbarle.
   const estilo = document.createElement('style');
   estilo.textContent = `
-    .cptt-caja {
-      position: absolute !important; z-index: 2147483647 !important;
-      display: flex !important; gap: 8px; margin: 0; padding: 0;
+    #cptt-caja {
+      position: fixed; left: 0; top: 0; z-index: 2147483647;
+      display: none; gap: 8px; margin: 0; padding: 0;
       transform: translate(-50%, -50%); pointer-events: none;
     }
-    .cptt-caja button {
+    #cptt-caja button {
       all: unset; pointer-events: auto; cursor: pointer; white-space: nowrap;
-      padding: 8px 13px; border-radius: 999px; line-height: 16px;
+      padding: 8px 13px; border-radius: 999px;
       background: rgba(20,20,20,.82); color: #fff;
       border: 1px solid rgba(255,255,255,.22);
       font: 600 13px/16px -apple-system, BlinkMacSystemFont, sans-serif;
       box-shadow: 0 2px 10px rgba(0,0,0,.45);
     }
-    .cptt-caja button:hover { background: #fe2c55; border-color: #fe2c55; }
+    #cptt-caja button:hover { background: #fe2c55; border-color: #fe2c55; }
     #cptt-aviso {
       position: fixed; z-index: 2147483647; left: 50%; bottom: 40px;
       transform: translateX(-50%); padding: 10px 16px; border-radius: 8px;
@@ -65,21 +69,21 @@
   `;
 
   const caja = document.createElement('div');
-  caja.className = 'cptt-caja';
-
+  caja.id = 'cptt-caja';
   const aviso = document.createElement('div');
   aviso.id = 'cptt-aviso';
 
-  // TikTok cambia la página al navegar; si quita los estilos, se vuelven a poner
-  function asegurarEstilos() {
+  // TikTok cambia la página al navegar; si quita algo, se vuelve a poner
+  function asegurar() {
     if (!estilo.isConnected) document.head.appendChild(estilo);
+    if (!caja.isConnected) document.body.appendChild(caja);
     if (!aviso.isConnected) document.body.appendChild(aviso);
   }
-  asegurarEstilos();
+  asegurar();
 
   let temporizadorAviso;
   function mostrarAviso(texto, ms = 2200) {
-    asegurarEstilos();
+    asegurar();
     aviso.textContent = texto;
     aviso.style.display = 'block';
     clearTimeout(temporizadorAviso);
@@ -87,26 +91,68 @@
   }
 
   // ---------- Qué hay bajo el mouse ----------
-  // TikTok pone capas transparentes encima de los videos y las fotos, así que
-  // se revisan todos los elementos que hay en el punto del mouse.
-  function tamanoSuficiente(el) {
+  // Datos que no cambian se calculan una sola vez por elemento
+  const ajusteDe = new WeakMap();   // cómo se ajusta la imagen dentro de su recuadro
+  const esFondo = new WeakMap();    // si una imagen es el fondo borroso de un video
+  const capaDe = new WeakMap();     // ventana abierta a la que pertenece un elemento
+  const marcoDe = new WeakMap();    // marco fijo dentro del que se mueve una foto o un video
+
+  // Recuadro donde de verdad hay imagen. Si el video o la foto se ajustan
+  // sin recortarse (con franjas negras), se descuentan las franjas.
+  function rectContenido(el) {
     const r = el.getBoundingClientRect();
-    return r.width >= TAMANO_MINIMO && r.height >= TAMANO_MINIMO;
+    const ancho = el.videoWidth || el.naturalWidth, alto = el.videoHeight || el.naturalHeight;
+    if (!ancho || !alto) return r;
+    let ajuste = ajusteDe.get(el);
+    if (!ajuste) { ajuste = getComputedStyle(el).objectFit; ajusteDe.set(el, ajuste); }
+    if (ajuste !== 'contain') return r;
+    const escala = Math.min(r.width / ancho, r.height / alto);
+    const w = ancho * escala, h = alto * escala;
+    const left = r.left + (r.width - w) / 2, top = r.top + (r.height - h) / 2;
+    return { left, top, right: left + w, bottom: top + h, width: w, height: h };
   }
 
-  function esFoto(el) {
-    if (el.tagName !== 'IMG') return false;
-    const src = el.currentSrc || el.src || '';
+  // En un carrusel las fotos se deslizan (a veces solas) dentro de un marco
+  // que no se mueve. Los botones se centran en ese marco para quedarse quietos.
+  function marcoFijo(el) {
+    const guardado = marcoDe.get(el);
+    if (guardado !== undefined && (guardado === null || guardado.isConnected)) return guardado;
+    const r = el.getBoundingClientRect();
+    let marco = null;
+    for (let n = el.parentElement; n && n !== document.body; n = n.parentElement) {
+      const p = n.getBoundingClientRect();
+      if (p.width < r.width * 0.5 || p.height < r.height * 0.5) continue; // envoltura sin tamaño
+      if (p.width > r.width * 1.5 || p.height > r.height * 1.5) break;    // ya es más grande que la foto
+      const cs = getComputedStyle(n);
+      if (cs.overflowX !== 'visible' || cs.overflowY !== 'visible') marco = n; // gana el más externo
+    }
+    marcoDe.set(el, marco);
+    return marco;
+  }
+
+  function sirve(r, x, y) {
+    return r.width >= TAMANO_MINIMO && r.height >= TAMANO_MINIMO &&
+      x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+  }
+
+  function esFoto(img) {
+    const src = img.currentSrc || img.src || '';
     if (!/tiktokcdn|ibyteimg|byteimg|muscdn/.test(src)) return false;
-    if (!tamanoSuficiente(el)) return false;
-    // El fondo borroso que TikTok pone detrás de los videos no cuenta
-    if (/blur/.test(getComputedStyle(el).filter) || /blur/.test(getComputedStyle(el.parentElement).filter)) return false;
-    return true;
+    let fondo = esFondo.get(img);
+    if (fondo === undefined) {
+      // El fondo borroso que TikTok pone detrás de los videos no cuenta
+      fondo = /blur/.test(getComputedStyle(img).filter) ||
+        (!!img.parentElement && /blur/.test(getComputedStyle(img.parentElement).filter));
+      esFondo.set(img, fondo);
+    }
+    return !fondo;
   }
 
   // Si hay una ventana encima de la página (un video o una foto abiertos),
   // devuelve esa capa para no mostrar botones en lo que queda detrás.
   function capaEncima(arriba) {
+    const guardada = capaDe.get(arriba);
+    if (guardada !== undefined && (guardada === null || guardada.isConnected)) return guardada;
     const anchoMin = window.innerWidth * 0.6, altoMin = window.innerHeight * 0.6;
     let capa = null;
     for (let n = arriba; n && n !== document.body; n = n.parentElement) {
@@ -114,92 +160,49 @@
       const r = n.getBoundingClientRect();
       if (r.width >= anchoMin && r.height >= altoMin) capa = n; // la más externa
     }
+    capaDe.set(arriba, capa);
     return capa;
   }
 
-  // Recuadro donde de verdad hay imagen. Si el video o la foto se ajustan
-  // sin recortarse (con franjas a los lados), se descuentan las franjas.
-  function rectContenido(el) {
-    const r = el.getBoundingClientRect();
-    const ancho = el.videoWidth || el.naturalWidth, alto = el.videoHeight || el.naturalHeight;
-    if (ancho && alto && getComputedStyle(el).objectFit === 'contain') {
-      const escala = Math.min(r.width / ancho, r.height / alto);
-      const w = ancho * escala, h = alto * escala;
-      const left = r.left + (r.width - w) / 2, top = r.top + (r.height - h) / 2;
-      return { left, top, right: left + w, bottom: top + h, width: w, height: h };
-    }
-    return r;
-  }
+  const videos = document.getElementsByTagName('video'); // lista viva, son pocos
 
-  function contiene(el, x, y) {
-    const r = rectContenido(el);
-    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
-  }
-
-  function objetivoVideo(v) {
-    const pausado = v.paused && v.readyState >= 2;
-    return { el: v, acciones: pausado ? ['frame', 'portada'] : ['portada'] };
-  }
-
-  // Devuelve { el, acciones: [...] } o null
+  // Devuelve { el, acciones: [...], rect } o null
   function objetivoEnPunto(x, y) {
-    const pila = document.elementsFromPoint(x, y).filter((e) => !caja.contains(e));
-    if (!pila.length) return null;
-    const capa = capaEncima(pila[0]);
+    const pila = document.elementsFromPoint(x, y);
+    const arriba = pila.find((e) => !caja.contains(e));
+    if (!arriba) return null;
+    const capa = capaEncima(arriba);
 
     // TikTok desactiva el mouse sobre sus videos, así que no aparecen entre
-    // los elementos del punto. Se buscan aparte (en la página hay pocos).
-    for (const v of document.getElementsByTagName('video')) {
-      if (!tamanoSuficiente(v) || (capa && !capa.contains(v)) || !contiene(v, x, y)) continue;
-      return objetivoVideo(v);
+    // los elementos del punto. Se revisan aparte.
+    for (const v of videos) {
+      const rect = rectContenido(v);
+      if (!sirve(rect, x, y) || (capa && !capa.contains(v))) continue;
+      const pausado = v.paused && v.readyState >= 2;
+      return { el: v, acciones: pausado ? ['frame', 'portada'] : ['portada'], rect };
     }
 
     for (const el of pila) {
-      if (!esFoto(el) || !contiene(el, x, y)) continue;
+      if (el.tagName !== 'IMG' || !esFoto(el)) continue;
+      const rect = rectContenido(el);
+      if (!sirve(rect, x, y)) continue;
       if (capa && !capa.contains(el)) return null; // está detrás de la ventana abierta
       // Miniatura de un video en una cuadrícula (perfil, búsqueda, explorar)
-      if (el.closest('a[href*="/video/"]')) return { el, acciones: ['portada'] };
-      return { el, acciones: ['imagen'] };
+      const acciones = el.closest('a[href*="/video/"]') ? ['portada'] : ['imagen'];
+      return { el, acciones, rect };
     }
     return null;
   }
 
-  // ---------- Dónde van los botones ----------
-  // Los botones se meten dentro del mismo recuadro del video o la foto. Así se
-  // mueven pegados a él al hacer scroll y no se corren al deslizar un carrusel.
-  function contenedorDe(el) {
-    const r = el.getBoundingClientRect();
-    let elegido = null;
-    for (let n = el.parentElement; n && n !== document.body; n = n.parentElement) {
-      const p = n.getBoundingClientRect();
-      // Se saltan las envolturas sin tamaño (TikTok mete la foto en una de alto cero)
-      if (p.width < r.width * 0.5 || p.height < r.height * 0.5) continue;
-      if (p.width > r.width * 1.5 || p.height > r.height * 1.5) break;
-      if (!elegido) elegido = n;
-      const cs = getComputedStyle(n);
-      if (cs.overflowX !== 'visible' || cs.overflowY !== 'visible') elegido = n;
-    }
-    return elegido || el.parentElement;
-  }
-
-  // Parte del video o la foto donde de verdad hay imagen (sin franjas negras),
-  // medida desde el borde de arriba del contenedor
-  function zonaConImagen(el, contenedor) {
-    const c = contenedor.getBoundingClientRect();
-    const r = rectContenido(el);
-    const arriba = Math.max(r.top, c.top), abajo = Math.min(r.bottom, c.bottom);
-    const izq = Math.max(r.left, c.left), der = Math.min(r.right, c.right);
-    return { arriba: arriba - c.top, alto: Math.max(abajo - arriba, 0), centro: (izq + der) / 2 - c.left };
-  }
-
   // ---------- Mostrar los botones ----------
   let objetivoActual = null;
-  let contenedorActual = null;
   let accionesPintadas = '';
+  let visible = false;
   let mouseX = -1, mouseY = -1;
+  let moviendo = false, temporizadorMover = null;
   let temporizadorRevision = null, ultimaRevision = 0;
-  let temporizadorEsconder = null;
   let temporizadorPrecarga = null, elPrecarga = null;
+  let temporizadorRepaso = null;
 
   function pintarBotones(acciones) {
     const clave = acciones.join(',');
@@ -215,62 +218,56 @@
     }
   }
 
-  function ubicar(el) {
-    const contenedor = contenedorDe(el);
-    if (contenedor !== contenedorActual || caja.parentElement !== contenedor) {
-      if (getComputedStyle(contenedor).position === 'static') contenedor.style.position = 'relative';
-      contenedor.appendChild(caja);
-      contenedorActual = contenedor;
-    }
-    const zona = zonaConImagen(el, contenedor);
-    caja.style.left = Math.round(zona.centro) + 'px';
-    caja.style.top = Math.round(zona.arriba + Math.max(zona.alto * ALTURA_BOTONES, 22)) + 'px';
-  }
-
-  function esconderYa() {
-    clearTimeout(temporizadorEsconder); temporizadorEsconder = null;
+  function ocultar() {
     clearTimeout(temporizadorPrecarga); elPrecarga = null;
-    if (caja.isConnected) caja.remove();
-    objetivoActual = null; contenedorActual = null;
-  }
-
-  // Se espera un momento antes de esconder: mientras un carrusel se desliza
-  // hay instantes sin foto bajo el mouse y los botones parpadearían.
-  function esconderPronto() {
-    if (!temporizadorEsconder && objetivoActual) temporizadorEsconder = setTimeout(esconderYa, 160);
+    if (visible) { caja.style.display = 'none'; visible = false; }
+    objetivoActual = null;
   }
 
   function actualizar() {
-    if (copiando) return;
-    if (mouseX < 0) return esconderYa();
+    if (copiando || moviendo || document.hidden) return;
+    if (mouseX < 0) return ocultar();
 
     const obj = objetivoEnPunto(mouseX, mouseY);
-    if (!obj) {
-      if (caja.contains(document.elementFromPoint(mouseX, mouseY))) return; // el mouse está sobre un botón
-      return esconderPronto();
-    }
-    clearTimeout(temporizadorEsconder); temporizadorEsconder = null;
+    if (!obj) return ocultar();
 
-    asegurarEstilos();
-    const cambio = !objetivoActual || obj.el !== objetivoActual.el || !caja.isConnected;
-    const accionesCambiaron = obj.acciones.join(',') !== accionesPintadas;
+    // Posición: centrado en la parte visible, cerca del borde de arriba
+    const r = obj.rect;
+    const marco = marcoFijo(obj.el);
+    const m = marco ? marco.getBoundingClientRect() : r;
+    const izq = Math.max(m.left, 0), der = Math.min(m.right, window.innerWidth);
+    const arriba = Math.max(r.top, m.top, 0), abajo = Math.min(r.bottom, m.bottom, window.innerHeight);
+    const y = arriba + Math.max(r.height * ALTURA_BOTONES, 22);
+    if (y > abajo - 20) return ocultar();
+
+    const cambio = !objetivoActual || objetivoActual.el !== obj.el;
     objetivoActual = obj;
+    asegurar();
     pintarBotones(obj.acciones);
-    if (cambio || accionesCambiaron) ubicar(obj.el);
+    caja.style.left = Math.round((izq + der) / 2) + 'px';
+    caja.style.top = Math.round(y) + 'px';
+    if (!visible) { caja.style.display = 'flex'; visible = true; }
+
+    if (cambio) {
+      // Un repaso corto después, por si la foto todavía se estaba deslizando
+      clearTimeout(temporizadorRepaso);
+      temporizadorRepaso = setTimeout(programar, 320);
+    }
 
     // La foto se prepara solo si el mouse se queda quieto encima un momento
     if (obj.el !== elPrecarga) {
       clearTimeout(temporizadorPrecarga);
       elPrecarga = obj.el;
       if (obj.acciones[0] === 'imagen') {
-        temporizadorPrecarga = setTimeout(() => preparar(obj.el, 'imagen').catch(() => {}), ESPERA_PRECARGA);
+        const el = obj.el;
+        temporizadorPrecarga = setTimeout(() => preparar(el, 'imagen').catch(() => {}), ESPERA_PRECARGA);
       }
     }
   }
 
   // Limita las revisiones para no cargar a TikTok mientras se mueve el mouse
   function programar() {
-    if (temporizadorRevision) return;
+    if (temporizadorRevision || moviendo) return;
     const espera = Math.max(0, PAUSA_ENTRE_REVISIONES - (performance.now() - ultimaRevision));
     temporizadorRevision = setTimeout(() => {
       temporizadorRevision = null;
@@ -279,17 +276,30 @@
     }, espera);
   }
 
+  // Mientras la página se mueve (scroll o cambio de video) el script no hace
+  // ningún cálculo: esconde los botones y espera a que todo quede quieto.
+  function alMover() {
+    if (!moviendo) { moviendo = true; ocultar(); }
+    clearTimeout(temporizadorMover);
+    temporizadorMover = setTimeout(() => { moviendo = false; programar(); }, ESPERA_TRAS_MOVER);
+  }
+
   document.addEventListener('mousemove', (e) => {
     mouseX = e.clientX; mouseY = e.clientY;
     programar();
   }, { passive: true });
   document.addEventListener('mouseleave', () => { mouseX = -1; programar(); });
-  window.addEventListener('scroll', programar, { passive: true, capture: true });
-  window.addEventListener('resize', () => { if (objetivoActual) ubicar(objetivoActual.el); }, { passive: true });
+  window.addEventListener('scroll', alMover, { passive: true, capture: true });
+  window.addEventListener('wheel', (e) => {
+    if (Math.abs(e.deltaX) + Math.abs(e.deltaY) > 4) alMover();
+  }, { passive: true, capture: true });
+  window.addEventListener('resize', alMover, { passive: true });
   // Al pausar o reproducir un video cambian los botones (aparece "Copiar frame")
   document.addEventListener('pause', programar, true);
   document.addEventListener('play', programar, true);
-  document.addEventListener('click', () => setTimeout(programar, 350), true);
+  // Un clic o una tecla pueden cambiar de foto o de video
+  document.addEventListener('click', (e) => { if (!caja.contains(e.target)) setTimeout(programar, 350); }, true);
+  document.addEventListener('keyup', () => setTimeout(programar, 350), true);
 
   // ---------- Descargar y convertir a PNG ----------
   async function descargar(url) {
@@ -324,20 +334,11 @@
     }
   }
 
-  // Prueba varias direcciones en orden y usa la primera que funcione
-  async function primeraQueFuncione(urls) {
-    let ultimoError = new Error('No hay imagen');
-    for (const url of urls) {
-      try { return await pngDeBitmap(await bitmapDesdeUrl(url), url); } catch (e) { ultimoError = e; }
-    }
-    throw ultimoError;
-  }
-
   // Descarga varias direcciones a la vez y se queda con la imagen más grande
   async function laMasGrande(urls) {
     const bitmaps = await Promise.all(urls.map((u) => bitmapDesdeUrl(u).then((bm) => ({ bm, u })).catch(() => null)));
     const validos = bitmaps.filter(Boolean);
-    if (!validos.length) throw new Error('No se pudo descargar la portada');
+    if (!validos.length) throw new Error('No se pudo descargar la imagen');
     validos.sort((a, b) => b.bm.width * b.bm.height - a.bm.width * a.bm.height);
     validos.slice(1).forEach((v) => v.bm.close());
     return pngDeBitmap(validos[0].bm, validos[0].u);
@@ -356,41 +357,65 @@
     return m ? m[1] : null;
   }
 
-  // TikTok guarda los datos de cada publicación dentro de la página (en React).
-  // Se buscan subiendo desde el video o la foto hasta encontrar la que tiene ese número.
-  function buscarEn(obj, id, visto, prof) {
-    if (!obj || typeof obj !== 'object' || prof > 7 || visto.has(obj)) return null;
-    visto.add(obj);
-    if (obj.id === id && (obj.video || obj.imagePost)) return obj;
-    for (const k in obj) {
-      if (k === '_owner' || k === 'return' || k === 'child' || k === 'sibling' || k === 'stateNode') continue;
-      let r = null;
-      try { r = buscarEn(obj[k], id, visto, prof + 1); } catch (_) { /* propiedad que no se puede leer */ }
-      if (r) return r;
+  // TikTok guarda los datos de cada publicación dentro de la página. Se
+  // buscan solo cuando se va a copiar una portada, con tres seguros para que
+  // la búsqueda nunca trabe la página: solo se miran objetos de datos simples
+  // (nunca reproductores ni partes de la página), con un tope de profundidad
+  // y un tope de objetos revisados.
+  const MAX_OBJETOS = 30000;
+  const itemsVistos = new Map();
+
+  function esDatoSimple(o) {
+    if (Array.isArray(o)) return true;
+    const proto = Object.getPrototypeOf(o);
+    return proto === Object.prototype || proto === null;
+  }
+
+  function buscarItem(raiz, id, estado) {
+    if (!raiz || typeof raiz !== 'object') return null;
+    const pendientes = [[raiz, 0]];
+    while (pendientes.length && estado.revisados < MAX_OBJETOS) {
+      const [obj, prof] = pendientes.pop();
+      if (estado.visto.has(obj) || !esDatoSimple(obj)) continue;
+      estado.visto.add(obj);
+      estado.revisados++;
+      if (obj.id === id && (obj.video || obj.imagePost)) return obj;
+      if (prof >= 8) continue;
+      for (const k of Object.keys(obj)) {
+        let v;
+        try { v = obj[k]; } catch (_) { continue; }
+        if (v && typeof v === 'object') pendientes.push([v, prof + 1]);
+      }
     }
     return null;
   }
 
   function datosDe(el, id) {
-    const visto = new WeakSet();
-    let revisados = 0;
-    for (let n = el; n && n !== document.body && revisados < 12; n = n.parentElement) {
+    if (itemsVistos.has(id)) return itemsVistos.get(id);
+    const estado = { visto: new WeakSet(), revisados: 0 };
+    let item = null, nodos = 0;
+    for (let n = el; n && n !== document.body && nodos < 12 && !item; n = n.parentElement) {
       const clave = Object.keys(n).find((k) => k.startsWith('__reactFiber'));
       if (!clave) continue;
-      revisados++;
+      nodos++;
       let f = n[clave];
-      for (let d = 0; f && d < 6; d++, f = f.return) {
-        const r = buscarEn(f.memoizedProps, id, visto, 0) || buscarEn(f.memoizedState, id, visto, 0);
-        if (r) return r;
+      for (let d = 0; f && d < 6 && !item; d++, f = f.return) {
+        item = buscarItem(f.memoizedProps, id, estado) || buscarItem(f.memoizedState, id, estado);
       }
     }
-    // Página de un video abierta directamente: los datos vienen en un script
-    try {
-      const s = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__');
-      const item = s && JSON.parse(s.textContent).__DEFAULT_SCOPE__?.['webapp.video-detail']?.itemInfo?.itemStruct;
-      if (item && item.id === id) return item;
-    } catch (_) { /* sin datos */ }
-    return null;
+    if (!item) {
+      // Página de un video abierta directamente: los datos vienen en un script
+      try {
+        const s = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__');
+        const dato = s && JSON.parse(s.textContent).__DEFAULT_SCOPE__?.['webapp.video-detail']?.itemInfo?.itemStruct;
+        if (dato && dato.id === id) item = dato;
+      } catch (_) { /* sin datos */ }
+    }
+    if (item) {
+      itemsVistos.set(id, item);
+      if (itemsVistos.size > 30) itemsVistos.delete(itemsVistos.keys().next().value);
+    }
+    return item;
   }
 
   function urlsDePortada(item) {
@@ -416,19 +441,22 @@
     return laMasGrande(urls);
   }
 
-  // Foto: la que se ve en pantalla ya viene completa. Si el navegador no
-  // puede abrirla, se prueban las otras direcciones que TikTok guarda.
+  // Foto: la que se ve en pantalla ya viene completa. Solo si el navegador no
+  // puede abrirla se buscan las otras direcciones que TikTok guarda.
   async function fotoDe(img) {
-    const urls = [img.currentSrc || img.src];
-    const id = idDe(img);
-    const item = id && datosDe(img, id);
-    if (item?.imagePost?.images) {
-      const nombre = urls[0].split('?')[0].split('/').pop();
-      const foto = item.imagePost.images.find((f) =>
+    const url = img.currentSrc || img.src;
+    try {
+      return await pngDeBitmap(await bitmapDesdeUrl(url), url);
+    } catch (errorPrimero) {
+      const id = idDe(img);
+      const item = id && datosDe(img, id);
+      const nombre = url.split('?')[0].split('/').pop();
+      const foto = item?.imagePost?.images?.find((f) =>
         f.imageURL?.urlList?.some((u) => u.split('?')[0].split('/').pop() === nombre));
-      foto?.imageURL?.urlList?.forEach((u) => { if (!urls.includes(u)) urls.push(u); });
+      const otras = (foto?.imageURL?.urlList || []).filter((u) => u !== url);
+      if (!otras.length) throw errorPrimero;
+      return laMasGrande(otras);
     }
-    return primeraQueFuncione(urls);
   }
 
   async function frameDeVideo(video) {
@@ -498,10 +526,10 @@
     }
   }
 
-  // Los botones viven dentro del video, así que se frenan todos los eventos
-  // del mouse: si no, TikTok pausaría el video o abriría la publicación.
-  for (const tipo of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'dblclick', 'touchstart', 'touchend']) {
-    caja.addEventListener(tipo, (e) => { e.stopPropagation(); if (tipo !== 'touchstart') e.preventDefault(); }, true);
+  // Se frenan los eventos del mouse sobre los botones para que TikTok no los
+  // tome como un clic en la página.
+  for (const tipo of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'dblclick']) {
+    caja.addEventListener(tipo, (e) => { e.stopPropagation(); e.preventDefault(); }, true);
   }
   caja.addEventListener('click', (e) => {
     e.preventDefault();
